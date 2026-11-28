@@ -11,11 +11,131 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+/// Teto do analyze — a UI nunca pode ficar presa em "Analisando...".
+pub const ANALYZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
 pub fn create_hidden_command<P: AsRef<std::ffi::OsStr>>(program: P) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+/// Resultado de um processo externo rodado com teto de tempo.
+pub struct CapturedRun {
+    pub success: bool,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub fn log_file_path(app: &AppHandle) -> PathBuf {
+    get_app_dir(app).join("logs").join("app.log")
+}
+
+/// Anexa uma linha ao log do app (cria `logs/`, recicla acima de 2 MB).
+pub fn append_log(path: &Path, msg: &str) {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if fs::metadata(path).map(|m| m.len() > 2_000_000).unwrap_or(false) {
+        let _ = fs::remove_file(path);
+    }
+    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "[{}] {}", ts, msg);
+    }
+}
+
+/// Roda um comando com teto de tempo, captura stdout/stderr e mata a árvore de
+/// processos se estourar. Sem isso, um yt-dlp travado deixa a UI em
+/// "Analisando..." para sempre (não existe timeout no `Command::output`).
+pub fn run_command_capture(
+    mut cmd: Command,
+    timeout: std::time::Duration,
+    label: &str,
+    log: Option<&Path>,
+) -> Result<CapturedRun, String> {
+    use std::io::Read;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let shown: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().to_string()).collect();
+    let program = cmd.get_program().to_string_lossy().to_string();
+    if let Some(p) = log {
+        append_log(p, &format!("[{}] run: {} {}", label, program, shown.join(" ")));
+    }
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| {
+        let msg = format!("Falha ao iniciar {}: {}", label, e);
+        if let Some(p) = log {
+            append_log(p, &format!("[{}] {}", label, msg));
+        }
+        msg
+    })?;
+    let pid = child.id();
+
+    let out_handle = child.stdout.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = p.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let err_handle = child.stderr.take().map(|mut p| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = p.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    let finished = Arc::new(AtomicBool::new(false));
+    let killed = Arc::new(AtomicBool::new(false));
+    let (finished_w, killed_w) = (finished.clone(), killed.clone());
+    // ponytail: pid reciclado entre fim do filho e o kill é janela de 100 ms;
+    // trocar por Job Object se aparecer matando processo alheio.
+    let watchdog = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if finished_w.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if !finished_w.load(Ordering::SeqCst) {
+            killed_w.store(true, Ordering::SeqCst);
+            let _ = create_hidden_command("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .output();
+        }
+    });
+
+    let status = child.wait().map_err(|e| format!("Falha ao aguardar {}: {}", label, e))?;
+    finished.store(true, Ordering::SeqCst);
+    let _ = watchdog.join();
+
+    let stdout = out_handle.map(|h| h.join().unwrap_or_default()).unwrap_or_default();
+    let stderr = err_handle.map(|h| h.join().unwrap_or_default()).unwrap_or_default();
+    let timed_out = killed.load(Ordering::SeqCst);
+
+    if let Some(p) = log {
+        let tail: Vec<&str> = stderr.lines().rev().take(6).collect();
+        append_log(
+            p,
+            &format!(
+                "[{}] fim: code={:?} timed_out={} stderr(6 ultimas): {}",
+                label,
+                status.code(),
+                timed_out,
+                tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+            ),
+        );
+    }
+
+    Ok(CapturedRun { success: status.success() && !timed_out, timed_out, stdout, stderr })
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -133,32 +253,55 @@ async fn analyze_video(app: AppHandle, url: String) -> Result<AnalysisResult, St
     let mut cmd = create_hidden_command(&yt_dlp);
     cmd.args(&["--dump-json", "--no-playlist"]);
     cmd.arg("--remote-components").arg("ejs:github");
-    cmd.arg("--js-runtimes").arg("node");
     if qjs.exists() {
         cmd.arg("--js-runtimes").arg(format!("quickjs:{}", qjs.to_string_lossy()));
+    } else {
+        cmd.arg("--js-runtimes").arg("node");
     }
-    cmd.arg("--socket-timeout").arg("30");
-    cmd.arg("--retries").arg("10");
+    cmd.arg("--socket-timeout").arg("20");
+    cmd.arg("--retries").arg("2");
     let cookies = identity::prepare_cookie(&app, "analyze");
     if let Some(jar) = &cookies {
         cmd.arg("--cookies").arg(jar);
     }
-    if let Some(proxy) = identity::next_proxy(&app) {
-        cmd.arg("--proxy").arg(&proxy);
+    let proxy = identity::next_proxy(&app);
+    if let Some(proxy) = &proxy {
+        cmd.arg("--proxy").arg(proxy);
     }
     cmd.arg("--sleep-requests").arg("1");
     cmd.arg(&url);
 
-    let output = cmd.output()
-        .map_err(|e| format!("Falha ao executar yt-dlp: {}", e))?;
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        eprintln!("[analyze_video error] {}", err);
-        return Err(format!("Erro no yt-dlp: {}", err.trim()));
+    let log = log_file_path(&app);
+    append_log(&log, &format!(
+        "[analyze_video] yt-dlp={} ({} bytes) qjs={} (existe={}) cookies={} proxy={}",
+        yt_dlp.display(),
+        fs::metadata(&yt_dlp).map(|m| m.len()).unwrap_or(0),
+        qjs.display(),
+        qjs.exists(),
+        cookies.is_some(),
+        proxy.is_some()
+    ));
+    let out = run_command_capture(cmd, ANALYZE_TIMEOUT, "analyze_video", Some(&log))?;
+    if out.timed_out {
+        let probe = create_hidden_command(&yt_dlp).arg("--version").output();
+        let probe_txt = match probe {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+            Err(e) => format!("yt-dlp nao iniciou: {e}"),
+        };
+        append_log(&log, &format!("[analyze_video] apos timeout, probe --version: {probe_txt}"));
+        return Err(format!(
+            "Tempo esgotado ({}s) ao analisar o vídeo. Verifique conexão/proxy. Log: {}",
+            ANALYZE_TIMEOUT.as_secs(),
+            log.display()
+        ));
     }
 
-    let json_str = String::from_utf8_lossy(&output.stdout);
+    if !out.success {
+        eprintln!("[analyze_video error] {}", out.stderr);
+        return Err(format!("Erro no yt-dlp: {}", out.stderr.trim()));
+    }
+
+    let json_str = out.stdout;
     let val: serde_json::Value = serde_json::from_str(&json_str).map_err(|e| e.to_string())?;
 
     let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("video").to_string();
@@ -214,32 +357,55 @@ async fn analyze_playlist(app: AppHandle, url: String) -> Result<PlaylistResult,
     let mut cmd = create_hidden_command(&yt_dlp);
     cmd.args(&["--flat-playlist", "--dump-json"]);
     cmd.arg("--remote-components").arg("ejs:github");
-    cmd.arg("--js-runtimes").arg("node");
     if qjs.exists() {
         cmd.arg("--js-runtimes").arg(format!("quickjs:{}", qjs.to_string_lossy()));
+    } else {
+        cmd.arg("--js-runtimes").arg("node");
     }
-    cmd.arg("--socket-timeout").arg("30");
-    cmd.arg("--retries").arg("10");
+    cmd.arg("--socket-timeout").arg("20");
+    cmd.arg("--retries").arg("2");
     let cookies = identity::prepare_cookie(&app, "analyze");
     if let Some(jar) = &cookies {
         cmd.arg("--cookies").arg(jar);
     }
-    if let Some(proxy) = identity::next_proxy(&app) {
-        cmd.arg("--proxy").arg(&proxy);
+    let proxy = identity::next_proxy(&app);
+    if let Some(proxy) = &proxy {
+        cmd.arg("--proxy").arg(proxy);
     }
     cmd.arg("--sleep-requests").arg("1");
     cmd.arg(&url);
 
-    let output = cmd.output()
-        .map_err(|e| format!("Falha ao executar yt-dlp: {}", e))?;
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        eprintln!("[analyze_playlist error] {}", err);
-        return Err(format!("Erro ao analisar playlist: {}", err.trim()));
+    let log = log_file_path(&app);
+    append_log(&log, &format!(
+        "[analyze_playlist] yt-dlp={} ({} bytes) qjs={} (existe={}) cookies={} proxy={}",
+        yt_dlp.display(),
+        fs::metadata(&yt_dlp).map(|m| m.len()).unwrap_or(0),
+        qjs.display(),
+        qjs.exists(),
+        cookies.is_some(),
+        proxy.is_some()
+    ));
+    let out = run_command_capture(cmd, ANALYZE_TIMEOUT, "analyze_playlist", Some(&log))?;
+    if out.timed_out {
+        let probe = create_hidden_command(&yt_dlp).arg("--version").output();
+        let probe_txt = match probe {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+            Err(e) => format!("yt-dlp nao iniciou: {e}"),
+        };
+        append_log(&log, &format!("[analyze_playlist] apos timeout, probe --version: {probe_txt}"));
+        return Err(format!(
+            "Tempo esgotado ({}s) ao analisar a playlist. Verifique conexão/proxy. Log: {}",
+            ANALYZE_TIMEOUT.as_secs(),
+            log.display()
+        ));
     }
 
-    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    if !out.success {
+        eprintln!("[analyze_playlist error] {}", out.stderr);
+        return Err(format!("Erro ao analisar playlist: {}", out.stderr.trim()));
+    }
+
+    let stdout_str = out.stdout;
     let mut videos = Vec::new();
     let mut playlist_title = "Playlist".to_string();
 
@@ -325,9 +491,10 @@ async fn start_download(
             cmd.arg("--no-mtime");
             cmd.arg("--windows-filenames");
             cmd.arg("--remote-components").arg("ejs:github");
-            cmd.arg("--js-runtimes").arg("node");
             if qjs.exists() {
                 cmd.arg("--js-runtimes").arg(format!("quickjs:{}", qjs.to_string_lossy()));
+            } else {
+                cmd.arg("--js-runtimes").arg("node");
             }
             if ffmpeg.exists() {
                 cmd.arg("--ffmpeg-location").arg(&ffmpeg_dir);
@@ -378,12 +545,15 @@ async fn start_download(
                 s
             }).collect();
             println!("[yt-dlp command] {}", args_disp.join(" "));
+            let dl_log = log_file_path(&app_handle);
+            append_log(&dl_log, &format!("[download {}] run: {}", task_id_clone, args_disp.join(" ")));
 
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
                     final_err = format!("Falha ao iniciar yt-dlp: {}", e);
                     eprintln!("[yt-dlp error] {}", final_err);
+                    append_log(&dl_log, &format!("[download {}] {}", task_id_clone, final_err));
                     break;
                 }
             };
@@ -392,6 +562,8 @@ async fn start_download(
             let stderr = child.stderr.take();
 
             let mut stderr_lines: Vec<String> = Vec::new();
+            let log_for_stderr = dl_log.clone();
+            let task_for_log = task_id_clone.clone();
             let stderr_handle = if let Some(err_pipe) = stderr {
                 Some(std::thread::spawn(move || {
                     let reader = BufReader::new(err_pipe);
@@ -399,6 +571,7 @@ async fn start_download(
                     for line in reader.lines() {
                         if let Ok(l) = line {
                             eprintln!("[yt-dlp stderr] {}", l);
+                            append_log(&log_for_stderr, &format!("[download {}] {}", task_for_log, l));
                             captured.push(l);
                         }
                     }
@@ -622,6 +795,52 @@ async fn open_folder(path: String) -> Result<(), String> {
 
 pub mod identity;
 pub mod updater;
+
+#[cfg(test)]
+mod proc_timeout_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn cmd(script: &str) -> Command {
+        let mut c = create_hidden_command("cmd.exe");
+        c.arg("/c").arg(script);
+        c
+    }
+
+    #[test]
+    fn captura_stdout_de_comando_rapido() {
+        let out = run_command_capture(cmd("echo ola"), Duration::from_secs(20), "teste", None).unwrap();
+        assert!(out.success, "stderr: {}", out.stderr);
+        assert!(!out.timed_out);
+        assert!(out.stdout.contains("ola"));
+    }
+
+    #[test]
+    fn comando_travado_e_morto_no_teto() {
+        let start = Instant::now();
+        let out = run_command_capture(
+            cmd("ping -n 30 127.0.0.1"),
+            Duration::from_secs(2),
+            "teste-lento",
+            None,
+        )
+        .unwrap();
+        assert!(out.timed_out, "deveria marcar timeout");
+        assert!(!out.success);
+        assert!(start.elapsed() < Duration::from_secs(15), "watchdog nao matou o processo");
+    }
+
+    #[test]
+    fn grava_comando_no_arquivo_de_log() {
+        let path = std::env::temp_dir().join(format!("ytdl-log-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = run_command_capture(cmd("echo logado"), Duration::from_secs(20), "label-x", Some(&path)).unwrap();
+        let txt = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(txt.contains("label-x"), "log sem o label: {txt}");
+        assert!(txt.contains("echo logado"), "log sem a linha de comando: {txt}");
+        let _ = std::fs::remove_file(&path);
+    }
+}
 
 pub fn run() {
     tauri::Builder::default()

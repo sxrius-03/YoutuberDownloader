@@ -55,3 +55,24 @@ O fluxo de release (`.github/workflows/release.yml`) roda no GitHub Actions acio
 1. Faz checkout e instala Node 20 + Rust toolchain estável x64.
 2. Compila nativamente o frontend e o bundle Tauri para Windows.
 3. Cria a GitHub Release no repositório anexando o instalador setup NSIS e pacote MSI com notas de versão automáticas.
+
+---
+
+## 🔎 Diagnóstico de análise travada (v2.1.1+)
+
+`analyze_video`/`analyze_playlist` rodam com teto de **90 s** (`ANALYZE_TIMEOUT`) via
+`run_command_capture`, que mata a árvore de processos (`taskkill /F /T`) ao estourar — sem
+isso um `yt-dlp` travado prendia a UI em "Analisando..." para sempre.
+
+Toda execução externa é registrada em `%LOCALAPPDATA%\com.siriux.youtubedownloader\logs\app.log`
+(reciclado acima de 2 MB): caminho dos binários com tamanho, presença de cookies/proxy,
+linha de comando completa, exit code, 6 últimas linhas de stderr e, após timeout, o
+`yt-dlp --version`. É daí que sai o diagnóstico quando trava em outra máquina.
+
+Na máquina com problema, `tools/diag-youtube.ps1` gera um relatório read-only (SO, rede/DNS/
+proxy, binários instalados, estado do app, processo travado, `yt-dlp` embutido rodando com
+teto de 150 s) — nada é alterado.
+
+O JS runtime do app é o **`qjs.exe` embutido**; `node` externo só entra como fallback se o
+quickjs não existir no pacote. Não reintroduza `--js-runtimes node` como dependência do
+caminho feliz.
