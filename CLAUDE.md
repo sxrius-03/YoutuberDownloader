@@ -76,3 +76,14 @@ teto de 150 s) — nada é alterado.
 O JS runtime do app é o **`qjs.exe` embutido**; `node` externo só entra como fallback se o
 quickjs não existir no pacote. Não reintroduza `--js-runtimes node` como dependência do
 caminho feliz.
+
+### `bin/qjs.exe` precisa ser **quickjs-ng ≥ 0.12**
+
+O yt-dlp ≥ 2026.10 só resolve o desafio `nsig` do YouTube em tempo aceitável com
+quickjs-ng ≥ 0.12; com o QuickJS antigo ele avisa *"will solve the JS challenges very
+slowly"* e trava para sempre (foi o bug da v2.1.0 nas máquinas sem Node.js). O binário
+atual é o **quickjs-ng 0.18.0** (`qjs --version` confirma).
+
+Atualizar: baixar `qjs-windows-x86_64.exe` de
+`https://github.com/quickjs-ng/quickjs/releases` para `bin/qjs.exe`. O workflow de release
+imprime a versão no log — se aparecer versão < 0.12, o build está errado.
