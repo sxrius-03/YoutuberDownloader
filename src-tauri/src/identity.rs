@@ -129,12 +129,16 @@ pub fn save_state(app: &AppHandle, st: &RrState) {
 }
 
 /// Gera jar anônimo (SEM conta) via curl.exe nativo do Windows: 2 GETs quentes.
+/// Timeouts curtos: curl sem `--max-time` pode travar indefinidamente e prender
+/// a análise em "Analisando..." (não há watchdog no `Command::output`).
 pub fn generate_cookie_jar(slot: &Path) -> Result<(), String> {
     let jar = slot.to_string_lossy().to_string();
     let ua = BROWSER_UA.to_string();
 
     let mut home = create_hidden_command("curl.exe");
     home.arg("-s").arg("-L")
+        .arg("--connect-timeout").arg("10")
+        .arg("--max-time").arg("20")
         .arg("-c").arg(&jar)
         .arg("-A").arg(&ua)
         .arg("https://www.youtube.com/?hl=pt-BR");
@@ -142,6 +146,8 @@ pub fn generate_cookie_jar(slot: &Path) -> Result<(), String> {
 
     let mut robots = create_hidden_command("curl.exe");
     robots.arg("-s").arg("-L")
+        .arg("--connect-timeout").arg("10")
+        .arg("--max-time").arg("20")
         .arg("-c").arg(&jar).arg("-b").arg(&jar)
         .arg("-A").arg(&ua)
         .arg("https://www.youtube.com/robots.txt");
