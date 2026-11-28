@@ -1,6 +1,6 @@
 [package]
 name = "youtube-downloader"
-version = "2.1.0"
+version = "2.1.1"
 description = "Youtube Downloader Native WebViewer App"
 authors = ["Siriux"]
 edition = "2021"
