@@ -29,7 +29,7 @@ export default function App() {
             <div className="brand-title">
               <span>Youtube Downloader</span>
             </div>
-            <div className="brand-subtitle">Desktop Native v2.1.1</div>
+            <div className="brand-subtitle">Desktop Native v2.1.2</div>
           </div>
         </div>
       </header>
