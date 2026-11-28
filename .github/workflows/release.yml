@@ -53,6 +53,7 @@ jobs:
             }
           }
           & "bin/yt-dlp.exe" --version
+          Write-Host "quickjs-ng: $(& 'bin/qjs.exe' --version)"
         shell: pwsh
 
       - name: Build Frontend & Compile Tauri Release
