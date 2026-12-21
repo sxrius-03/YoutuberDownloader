@@ -375,18 +375,52 @@ fn analyze_playlist_blocking(app: &AppHandle, url: &str) -> Result<PlaylistResul
 
 #[tauri::command]
 async fn analyze_video(app: AppHandle, url: String) -> Result<AnalysisResult, String> {
+    let key = analysis_cache::video_key(&url)
+        .unwrap_or_else(|| analysis_cache::fallback_key(&url));
+    let cache = analysis_cache::cache_for(&app);
+    if let Some(hit) = cache.get_video(&key) {
+        return Ok(hit);
+    }
+    let flight_key = format!("v:{}", key);
+    let _flight = cache.flight(&flight_key).await;
+    if let Some(hit) = cache.get_video(&key) {
+        return Ok(hit);
+    }
     let app2 = app.clone();
-    tauri::async_runtime::spawn_blocking(move || analyze_video_blocking(&app2, &url))
+    let url2 = url.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || analyze_video_blocking(&app2, &url2))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+    if result.resolutions != ["Melhor".to_string()] {
+        cache.put_video(&key, result.clone());
+    }
+    cache.forget_flight(&flight_key);
+    Ok(result)
 }
 
 #[tauri::command]
 async fn analyze_playlist(app: AppHandle, url: String) -> Result<PlaylistResult, String> {
+    let key = analysis_cache::playlist_key(&url)
+        .unwrap_or_else(|| analysis_cache::fallback_key(&url));
+    let cache = analysis_cache::cache_for(&app);
+    if let Some(hit) = cache.get_playlist(&key) {
+        return Ok(hit);
+    }
+    let flight_key = format!("p:{}", key);
+    let _flight = cache.flight(&flight_key).await;
+    if let Some(hit) = cache.get_playlist(&key) {
+        return Ok(hit);
+    }
     let app2 = app.clone();
-    tauri::async_runtime::spawn_blocking(move || analyze_playlist_blocking(&app2, &url))
+    let url2 = url.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || analyze_playlist_blocking(&app2, &url2))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+    if !result.videos.is_empty() {
+        cache.put_playlist(&key, result.clone());
+    }
+    cache.forget_flight(&flight_key);
+    Ok(result)
 }
 
 
