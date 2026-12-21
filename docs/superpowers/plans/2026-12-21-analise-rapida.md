@@ -1251,4 +1251,17 @@ Probe `scripts/measure-analyze.ps1` (binário bundlado, args lean, máquina do d
 
 Gates automatizados pós-implementação: `cargo test` 25 passed / 0 failed / 0 warnings (7 `analyze_tests` + 11 `analysis_cache` + 7 `identity`; `updater.rs` tem 0 testes em HEAD, baseline de 21 do plano estava stale); `npm --prefix frontend run build` OK (tsc + vite, 1806 módulos); `npm --prefix frontend run lint` limpo.
 
-Tempos de cache/disco percebidos (<0.5s) dependem do checklist manual no app (Task 5 Step 3: Colar, Ctrl+V+debounce, X+recolar, restart com `analysis-cache.json` em disco, download pós-análise). Checklist manual não executado nesta sessão: pendente de validação interativa pelo usuário antes do merge.
+Checklist manual (Task 5 Step 3) executado em 2026-12-21 via Computer Use no app Tauri (`tauri dev`) + Playwright (`e2e/analise-rapida.spec.ts`, 5 testes novos; suite completa 24/24):
+
+| Caso | Resultado medido |
+|---|---|
+| Vídeo cold via digitação (prefetch sem clique) | disparou sozinho após debounce; título+resoluções (até 2160p) visíveis; cache em disco gravado ~4s após o set (debounce 0.6s + lean ~3.5s) |
+| X limpa → mesma URL com `&si=` diferente | resultado imediato do cache por `videoId` (mtime de `analysis-cache.json` inalterado nos hits) |
+| Restart do app → reanalisar | hit de disco: resultado presente em ≤2.2s incluindo overhead da ferramenta (debounce domina) |
+| Playlist via digitação (sem clique) | lista "Select Lectures" (2 itens) em ~3s, prefetch OK |
+| Playwright: ID incompleto não dispara; completar dispara | 0 chamadas com 6 chars; 1 chamada ao completar 11 |
+| Playwright: botão Colar (clipboard real do browser) | análise imediata, 1 chamada; timer de debounce não repetiu nem apagou resultado após 1.2s (regressão stale-closure coberta) |
+| Playwright: clique Analisar após prefetch | dedupe: total de 1 chamada |
+| Download pós-análise (áudio MP3) | iniciou pelo caminho JS inalterado; travou na fase solver (Node `TypeError: a.addOnDisposeCallback is not a function` → fallback QuickJS lento, 0% por >2min). Comportamento pré-existente de `main`, fora do escopo deste plano; download em si não concluído nesta validação |
+
+Console do app sem erro novo nos fluxos de análise/cache/prefetch.
