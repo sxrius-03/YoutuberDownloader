@@ -620,6 +620,7 @@ async fn open_folder(path: String) -> Result<(), String> {
     }
 }
 
+pub mod analysis_cache;
 pub mod identity;
 pub mod updater;
 
