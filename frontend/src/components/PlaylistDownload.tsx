@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   Clipboard,
   Search,
@@ -18,7 +18,8 @@ import {
   getSettings,
   analyzePlaylist,
   startDownload,
-  openFolder
+  openFolder,
+  youtubePlaylistId
 } from '../api/bridge';
 import FolderPicker from './FolderPicker';
 import Banner from './Banner';
@@ -44,6 +45,17 @@ export default function PlaylistDownload() {
   const [errorCount, setErrorCount] = useState(0);
   const [finished, setFinished] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [analyzedFor, setAnalyzedFor] = useState('');
+  const urlRef = useRef('');
+  urlRef.current = url;
+  const analyzedForRef = useRef('');
+  analyzedForRef.current = analyzedFor;
+  const downloadingRef = useRef(false);
+  downloadingRef.current = downloading;
+  const videosRef = useRef<PlaylistVideo[]>([]);
+  videosRef.current = videos;
+  const inflightRef = useRef<string | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     getSettings()
@@ -54,19 +66,16 @@ export default function PlaylistDownload() {
       .catch(() => {});
   }, []);
 
-  const handlePasteClipboard = async () => {
-    try {
-      const text = await navigator.clipboard.readText();
-      if (text && text.trim().startsWith('http')) {
-        setUrl(text.trim());
-      }
-    } catch {
-      // Sem permissão de leitura da área de transferência: o usuário cola com Ctrl+V.
+  const runAnalyzePlaylist = async (target: string) => {
+    const trimmed = target.trim();
+    if (!trimmed || downloadingRef.current) return;
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
     }
-  };
-
-  const handleAnalyze = async () => {
-    if (!url.trim()) return;
+    if (inflightRef.current === trimmed) return;
+    if (videosRef.current.length > 0 && analyzedForRef.current === trimmed) return;
+    inflightRef.current = trimmed;
     setLoading(true);
     setVideos([]);
     setTitle('');
@@ -76,16 +85,55 @@ export default function PlaylistDownload() {
     setFinished(false);
 
     try {
-      const data = await analyzePlaylist(url.trim());
+      const data = await analyzePlaylist(trimmed);
+      if (trimmed !== urlRef.current.trim()) return;
       setTitle(data.title || 'Playlist do YouTube');
       setVideos(data.videos || []);
       setSelectedUrls(new Set((data.videos || []).map(v => v.url)));
+      setAnalyzedFor(trimmed);
     } catch (e: any) {
-      setErrorMsg('Falha ao analisar a playlist: ' + (e?.message || String(e)));
+      if (trimmed === urlRef.current.trim()) {
+        setErrorMsg('Falha ao analisar a playlist: ' + (e?.message || String(e)));
+      }
     } finally {
-      setLoading(false);
+      if (inflightRef.current === trimmed) {
+        inflightRef.current = null;
+        setLoading(false);
+      }
     }
   };
+
+  const handleAnalyze = () => void runAnalyzePlaylist(urlRef.current);
+
+  const handlePasteClipboard = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text && text.trim().startsWith('http')) {
+        setUrl(text.trim());
+        urlRef.current = text.trim();
+        void runAnalyzePlaylist(text.trim());
+      }
+    } catch {
+      // Sem permissão de leitura da área de transferência: o usuário cola com Ctrl+V.
+    }
+  };
+
+  /* oxlint-disable react-hooks/exhaustive-deps */
+  useEffect(() => {
+    if (!youtubePlaylistId(url) || downloading) return;
+    const target = url.trim();
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      void runAnalyzePlaylist(target);
+    }, 600);
+    return () => {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, [url]);
+  /* oxlint-enable react-hooks/exhaustive-deps */
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter' && !loading && !downloading && url.trim()) {
@@ -200,7 +248,17 @@ export default function PlaylistDownload() {
           <button
             type="button"
             className="btn-icon-action btn-icon-only"
-            onClick={() => setUrl('')}
+            onClick={() => {
+              setUrl('');
+              urlRef.current = '';
+              setAnalyzedFor('');
+              setFinished(false);
+              setLogs([]);
+              if (timerRef.current) {
+                clearTimeout(timerRef.current);
+                timerRef.current = null;
+              }
+            }}
             title="Limpar campo"
             aria-label="Limpar campo"
           >
