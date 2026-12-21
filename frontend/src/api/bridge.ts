@@ -118,6 +118,24 @@ export async function analyzePlaylist(url: string): Promise<PlaylistResult> {
   return res.json();
 }
 
+const YT_HOST = /^(?:https?:\/\/)?(?:[\w-]+\.)*(?:youtube\.com|youtu\.be)\//i;
+
+export function youtubeVideoId(url: string): string | null {
+  const u = url.trim();
+  if (!YT_HOST.test(u)) return null;
+  const watch = u.match(/[?&]v=([\w-]{11})(?![\w-])/);
+  if (watch) return watch[1];
+  const path = u.match(/(?:youtu\.be\/|shorts\/|live\/|embed\/)([\w-]{11})(?![\w-])/);
+  return path ? path[1] : null;
+}
+
+export function youtubePlaylistId(url: string): string | null {
+  const u = url.trim();
+  if (!YT_HOST.test(u)) return null;
+  const m = u.match(/[?&]list=([\w-]{10,})(?![\w-])/);
+  return m ? m[1] : null;
+}
+
 export async function getHistory(): Promise<HistoryItem[]> {
   if (isTauri()) {
     return invoke<HistoryItem[]>('get_history');

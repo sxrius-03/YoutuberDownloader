@@ -60,9 +60,11 @@ O fluxo de release (`.github/workflows/release.yml`) roda no GitHub Actions acio
 
 ## 🔎 Diagnóstico de análise travada (v2.1.1+)
 
-`analyze_video`/`analyze_playlist` rodam com teto de **90 s** (`ANALYZE_TIMEOUT`) via
-`run_command_capture`, que mata a árvore de processos (`taskkill /F /T`) ao estourar — sem
-isso um `yt-dlp` travado prendia a UI em "Analisando..." para sempre.
+`analyze_video`/`analyze_playlist` rodam via `run_command_capture`, que mata a árvore de
+processos (`taskkill /F /T`) ao estourar o teto — sem isso um `yt-dlp` travado prendia a UI
+em "Analisando..." para sempre. Desde a análise rápida (v2.1.3), os tetos são por modo:
+vídeo lean 60 s / fallback completo 180 s; playlist lean 120 s / retry 180 s (a constante
+`ANALYZE_TIMEOUT` de 90 s permanece só como referência histórica, sem uso no caminho atual).
 
 Toda execução externa é registrada em `%LOCALAPPDATA%\com.siriux.youtubedownloader\logs\app.log`
 (reciclado acima de 2 MB): caminho dos binários com tamanho, presença de cookies/proxy,

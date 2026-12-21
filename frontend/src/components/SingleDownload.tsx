@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   Clipboard,
   Search,
@@ -18,7 +18,8 @@ import {
   saveSettingPath,
   analyzeVideo,
   startDownload,
-  openFolder
+  openFolder,
+  youtubeVideoId
 } from '../api/bridge';
 import FolderPicker from './FolderPicker';
 import Banner from './Banner';
@@ -59,6 +60,17 @@ export default function SingleDownload() {
   const [eta, setEta] = useState('');
   const [isSuccess, setIsSuccess] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [analyzedFor, setAnalyzedFor] = useState('');
+  const urlRef = useRef('');
+  urlRef.current = url;
+  const analyzedForRef = useRef('');
+  analyzedForRef.current = analyzedFor;
+  const downloadingRef = useRef(false);
+  downloadingRef.current = downloading;
+  const hasAnalysisRef = useRef(false);
+  hasAnalysisRef.current = analysis != null;
+  const inflightRef = useRef<string | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     getSettings()
@@ -69,19 +81,16 @@ export default function SingleDownload() {
       .catch(() => {});
   }, []);
 
-  const handlePasteClipboard = async () => {
-    try {
-      const text = await navigator.clipboard.readText();
-      if (text && text.trim().startsWith('http')) {
-        setUrl(text.trim());
-      }
-    } catch {
-      // Sem permissão de leitura da área de transferência: o usuário cola com Ctrl+V.
+  const runAnalyze = async (target: string) => {
+    const trimmed = target.trim();
+    if (!trimmed || downloadingRef.current) return;
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
     }
-  };
-
-  const handleAnalyze = async () => {
-    if (!url.trim()) return;
+    if (inflightRef.current === trimmed) return;
+    if (hasAnalysisRef.current && analyzedForRef.current === trimmed) return;
+    inflightRef.current = trimmed;
     setLoading(true);
     setAnalysis(null);
     setIsSuccess(false);
@@ -89,20 +98,60 @@ export default function SingleDownload() {
     setStatusText('Analisando o vídeo e as resoluções disponíveis...');
 
     try {
-      const data = await analyzeVideo(url.trim());
+      const data = await analyzeVideo(trimmed);
+      if (trimmed !== urlRef.current.trim()) return;
       setAnalysis(data);
+      setAnalyzedFor(trimmed);
       setFilename(data.title);
       if (data.resolutions && data.resolutions.length > 0) {
         setSelectedQuality(data.resolutions[0]);
       }
       setStatusText('');
     } catch (e: any) {
-      setErrorMsg('Falha ao analisar a URL: ' + (e?.message || String(e)));
-      setStatusText('');
+      if (trimmed === urlRef.current.trim()) {
+        setErrorMsg('Falha ao analisar a URL: ' + (e?.message || String(e)));
+        setStatusText('');
+      }
     } finally {
-      setLoading(false);
+      if (inflightRef.current === trimmed) {
+        inflightRef.current = null;
+        setLoading(false);
+        setStatusText('');
+      }
     }
   };
+
+  const handleAnalyze = () => void runAnalyze(urlRef.current);
+
+  const handlePasteClipboard = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text && text.trim().startsWith('http')) {
+        setUrl(text.trim());
+        urlRef.current = text.trim();
+        void runAnalyze(text.trim());
+      }
+    } catch {
+      // Sem permissão de leitura da área de transferência: o usuário cola com Ctrl+V.
+    }
+  };
+
+  /* oxlint-disable react-hooks/exhaustive-deps */
+  useEffect(() => {
+    if (!youtubeVideoId(url) || downloading) return;
+    const target = url.trim();
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      void runAnalyze(target);
+    }, 600);
+    return () => {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, [url]);
+  /* oxlint-enable react-hooks/exhaustive-deps */
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter' && !loading && !downloading && url.trim()) {
@@ -173,6 +222,7 @@ export default function SingleDownload() {
 
   const handleReset = () => {
     setUrl('');
+    setAnalyzedFor('');
     setAnalysis(null);
     setFilename('');
     setProgress(0);
@@ -203,7 +253,15 @@ export default function SingleDownload() {
           <button
             type="button"
             className="btn-icon-action btn-icon-only"
-            onClick={() => setUrl('')}
+            onClick={() => {
+              setUrl('');
+              urlRef.current = '';
+              setAnalyzedFor('');
+              if (timerRef.current) {
+                clearTimeout(timerRef.current);
+                timerRef.current = null;
+              }
+            }}
             title="Limpar campo"
             aria-label="Limpar campo"
           >
