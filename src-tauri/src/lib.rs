@@ -124,52 +124,111 @@ fn get_bin_path(app: &AppHandle, binary_name: &str) -> PathBuf {
     PathBuf::from(binary_name)
 }
 
-#[tauri::command]
-async fn analyze_video(app: AppHandle, url: String) -> Result<AnalysisResult, String> {
-    let yt_dlp = get_bin_path(&app, "yt-dlp.exe");
-    let qjs = get_bin_path(&app, "qjs.exe");
-    println!("[analyze_video] Using yt-dlp binary at: {:?}", yt_dlp);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AnalyzeMode {
+    LeanVideo,
+    LeanPlaylist,
+    FullVideo,       // fallback do vídeo: caminho completo sem --sleep-requests
+    PlaylistRetry,   // retry da playlist: lean + jar anônimo + proxy (sem JS)
+}
 
-    let mut cmd = create_hidden_command(&yt_dlp);
-    cmd.args(&["--dump-json", "--no-playlist"]);
-    cmd.arg("--remote-components").arg("ejs:github");
-    cmd.arg("--js-runtimes").arg("node");
-    if qjs.exists() {
-        cmd.arg("--js-runtimes").arg(format!("quickjs:{}", qjs.to_string_lossy()));
+fn analyze_args(url: &str, mode: AnalyzeMode, qjs: Option<&Path>, cookie: Option<&Path>, proxy: Option<&str>) -> Vec<String> {
+    let mut a: Vec<String> = Vec::new();
+    let push = |a: &mut Vec<String>, xs: &[&str]| xs.iter().for_each(|x| a.push(x.to_string()));
+    match mode {
+        AnalyzeMode::LeanVideo => push(&mut a, &["--dump-json", "--no-playlist", "--no-warnings", "--socket-timeout", "10", "--retries", "2"]),
+        AnalyzeMode::LeanPlaylist => push(&mut a, &["--flat-playlist", "--dump-json", "--no-warnings", "--socket-timeout", "10", "--retries", "2"]),
+        AnalyzeMode::FullVideo => {
+            push(&mut a, &["--dump-json", "--no-playlist", "--no-warnings", "--remote-components", "ejs:github", "--js-runtimes", "node"]);
+            if let Some(q) = qjs {
+                a.push("--js-runtimes".to_string());
+                a.push(format!("quickjs:{}", q.to_string_lossy()));
+            }
+            push(&mut a, &["--socket-timeout", "20", "--retries", "3"]);
+            if let Some(j) = cookie {
+                a.push("--cookies".to_string());
+                a.push(j.to_string_lossy().to_string());
+            }
+            if let Some(p) = proxy {
+                a.push("--proxy".to_string());
+                a.push(p.to_string());
+            }
+        }
+        AnalyzeMode::PlaylistRetry => {
+            push(&mut a, &["--flat-playlist", "--dump-json", "--no-warnings", "--socket-timeout", "20", "--retries", "3"]);
+            if let Some(j) = cookie {
+                a.push("--cookies".to_string());
+                a.push(j.to_string_lossy().to_string());
+            }
+            if let Some(p) = proxy {
+                a.push("--proxy".to_string());
+                a.push(p.to_string());
+            }
+        }
     }
-    cmd.arg("--socket-timeout").arg("30");
-    cmd.arg("--retries").arg("10");
-    let cookies = identity::prepare_cookie(&app, "analyze");
-    if let Some(jar) = &cookies {
-        cmd.arg("--cookies").arg(jar);
-    }
-    if let Some(proxy) = identity::next_proxy(&app) {
-        cmd.arg("--proxy").arg(&proxy);
-    }
-    cmd.arg("--sleep-requests").arg("1");
-    cmd.arg(&url);
+    a.push(url.to_string());
+    a
+}
 
-    let output = cmd.output()
+fn run_yt_dlp(bin: &Path, args: &[String], timeout: std::time::Duration) -> Result<String, String> {
+    use std::io::{BufReader, Read};
+    use std::time::Instant;
+    let mut child = create_hidden_command(bin)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("Falha ao executar yt-dlp: {}", e))?;
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        eprintln!("[analyze_video error] {}", err);
-        return Err(format!("Erro no yt-dlp: {}", err.trim()));
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let out_handle = out_pipe.map(|p| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = BufReader::new(p).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+    let err_handle = err_pipe.map(|p| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = BufReader::new(p).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => {
+                let stdout = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                let stderr = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                if status.success() {
+                    return Ok(stdout);
+                }
+                let msg = stderr.trim().to_string();
+                return Err(if msg.is_empty() {
+                    format!("yt-dlp encerrou sem saída de erro (exit {:?})", status.code())
+                } else {
+                    msg
+                });
+            }
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("yt-dlp excedeu {}s (timeout)", timeout.as_secs()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
     }
+}
 
-    let json_str = String::from_utf8_lossy(&output.stdout);
-    let val: serde_json::Value = serde_json::from_str(&json_str).map_err(|e| e.to_string())?;
-
+fn parse_video_json(json_str: &str) -> Result<AnalysisResult, String> {
+    let val: serde_json::Value = serde_json::from_str(json_str).map_err(|e| e.to_string())?;
     let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("video").to_string();
     let thumbnail = val.get("thumbnail").and_then(|v| v.as_str()).map(|s| s.to_string());
     let uploader = val.get("uploader").or_else(|| val.get("channel")).and_then(|v| v.as_str()).map(|s| s.to_string());
-    let duration = val.get("duration").and_then(|v| v.as_i64()).map(|d| {
-        let mins = d / 60;
-        let secs = d % 60;
-        format!("{:02}:{:02}", mins, secs)
-    });
-
+    let duration = val.get("duration").and_then(|v| v.as_i64()).map(|d| format!("{:02}:{:02}", d / 60, d % 60));
     let mut resolutions = Vec::new();
     if let Some(formats) = val.get("formats").and_then(|v| v.as_array()) {
         for f in formats {
@@ -188,12 +247,10 @@ async fn analyze_video(app: AppHandle, url: String) -> Result<AnalysisResult, St
             }
         }
     }
-
-    resolutions.sort_by(|a, b| b.parse::<i32>().unwrap_or(0).cmp(&a.parse::<i32>().unwrap_or(0)));
+    resolutions.sort_by(|x, y| y.parse::<i32>().unwrap_or(0).cmp(&x.parse::<i32>().unwrap_or(0)));
     if resolutions.is_empty() {
         resolutions.push("Melhor".to_string());
     }
-
     Ok(AnalysisResult {
         title,
         resolutions,
@@ -205,64 +262,133 @@ async fn analyze_video(app: AppHandle, url: String) -> Result<AnalysisResult, St
     })
 }
 
-#[tauri::command]
-async fn analyze_playlist(app: AppHandle, url: String) -> Result<PlaylistResult, String> {
-    let yt_dlp = get_bin_path(&app, "yt-dlp.exe");
-    let qjs = get_bin_path(&app, "qjs.exe");
-    println!("[analyze_playlist] Using yt-dlp binary at: {:?}", yt_dlp);
-
-    let mut cmd = create_hidden_command(&yt_dlp);
-    cmd.args(&["--flat-playlist", "--dump-json"]);
-    cmd.arg("--remote-components").arg("ejs:github");
-    cmd.arg("--js-runtimes").arg("node");
-    if qjs.exists() {
-        cmd.arg("--js-runtimes").arg(format!("quickjs:{}", qjs.to_string_lossy()));
-    }
-    cmd.arg("--socket-timeout").arg("30");
-    cmd.arg("--retries").arg("10");
-    let cookies = identity::prepare_cookie(&app, "analyze");
-    if let Some(jar) = &cookies {
-        cmd.arg("--cookies").arg(jar);
-    }
-    if let Some(proxy) = identity::next_proxy(&app) {
-        cmd.arg("--proxy").arg(&proxy);
-    }
-    cmd.arg("--sleep-requests").arg("1");
-    cmd.arg(&url);
-
-    let output = cmd.output()
-        .map_err(|e| format!("Falha ao executar yt-dlp: {}", e))?;
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        eprintln!("[analyze_playlist error] {}", err);
-        return Err(format!("Erro ao analisar playlist: {}", err.trim()));
-    }
-
-    let stdout_str = String::from_utf8_lossy(&output.stdout);
+fn parse_playlist_stdout(stdout_str: &str) -> PlaylistResult {
     let mut videos = Vec::new();
     let mut playlist_title = "Playlist".to_string();
-
     for line in stdout_str.lines() {
-        if line.trim().is_empty() { continue; }
+        if line.trim().is_empty() {
+            continue;
+        }
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
             if let Some(pt) = val.get("playlist_title").and_then(|v| v.as_str()) {
                 playlist_title = pt.to_string();
             }
             let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("Vídeo").to_string();
-            let video_url = val.get("url").or_else(|| val.get("webpage_url"))
-                .and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let video_url = val.get("url").or_else(|| val.get("webpage_url")).and_then(|v| v.as_str()).unwrap_or("").to_string();
             if !video_url.is_empty() {
                 videos.push(PlaylistVideo { title, url: video_url });
             }
         }
     }
-
-    Ok(PlaylistResult {
-        title: playlist_title,
-        videos,
-    })
+    PlaylistResult { title: playlist_title, videos }
 }
+
+fn needs_fallback(r: &AnalysisResult) -> bool {
+    // Metadado parcial não pode ser aceito calado: 1 altura só ou teto <720p
+    // dispara o caminho completo 1x. Vídeo legitimamente 360p paga esse
+    // fallback na 1ª análise; depois o resultado (mesmo baixo) entra no cache.
+    let max_h = r.resolutions.iter().filter_map(|s| s.parse::<i32>().ok()).max().unwrap_or(0);
+    r.resolutions.len() <= 1 || max_h < 720
+}
+
+fn unique_task_id(prefix: &str) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{}-{}-{}", prefix, std::process::id(), nanos, seq)
+}
+
+fn analyze_video_blocking(app: &AppHandle, url: &str) -> Result<AnalysisResult, String> {
+    use std::time::Duration;
+    let yt_dlp = get_bin_path(app, "yt-dlp.exe");
+    println!("[analyze_video] Using yt-dlp binary at: {:?}", yt_dlp);
+    let lean_args = analyze_args(url, AnalyzeMode::LeanVideo, None, None, None);
+    let lean_err: String;
+    match run_yt_dlp(&yt_dlp, &lean_args, Duration::from_secs(60)) {
+        Ok(stdout) => match parse_video_json(&stdout) {
+            Ok(r) if !needs_fallback(&r) => return Ok(r),
+            Ok(_) => lean_err = "lean retornou metadado incompleto".to_string(),
+            Err(e) => return Err(format!("Erro no yt-dlp: {}", e)),
+        },
+        Err(e) => {
+            // Erro lean genérico (rede/timeout) NÃO cai no caminho JS lento:
+            // só bloqueio anti-bot justifica o fallback completo.
+            if !identity::is_block_error(&e) {
+                return Err(format!("Erro no yt-dlp: {}", e));
+            }
+            lean_err = e;
+        }
+    }
+    println!("[analyze_video] fallback completo (lean: {})", lean_err);
+    let qjs = get_bin_path(app, "qjs.exe");
+    let cookies = identity::prepare_cookie(app, &unique_task_id("analyze"));
+    let proxy = identity::next_proxy(app);
+    let full_args = analyze_args(
+        url,
+        AnalyzeMode::FullVideo,
+        if qjs.exists() { Some(qjs.as_path()) } else { None },
+        cookies.as_deref(),
+        proxy.as_deref(),
+    );
+    let res = run_yt_dlp(&yt_dlp, &full_args, Duration::from_secs(180))
+        .and_then(|s| parse_video_json(&s))
+        .map_err(|e| format!("Erro no yt-dlp: {} (lean: {})", e, lean_err));
+    if let Some(j) = &cookies {
+        let _ = fs::remove_file(j);
+    }
+    res
+}
+
+fn analyze_playlist_blocking(app: &AppHandle, url: &str) -> Result<PlaylistResult, String> {
+    use std::time::Duration;
+    let yt_dlp = get_bin_path(app, "yt-dlp.exe");
+    println!("[analyze_playlist] Using yt-dlp binary at: {:?}", yt_dlp);
+    let lean_args = analyze_args(url, AnalyzeMode::LeanPlaylist, None, None, None);
+    let lean_err: String;
+    match run_yt_dlp(&yt_dlp, &lean_args, Duration::from_secs(120)) {
+        Ok(stdout) => {
+            let r = parse_playlist_stdout(&stdout);
+            if !r.videos.is_empty() {
+                return Ok(r);
+            }
+            lean_err = "lean retornou playlist vazia".to_string();
+        }
+        Err(e) => lean_err = e,
+    }
+    // Retry 1x com jar anônimo + proxy (sem JS: flat não decifra stream).
+    // Cobre usuário com proxy configurado e sessão barrada.
+    println!("[analyze_playlist] retry com cookie/proxy (lean: {})", lean_err);
+    let cookies = identity::prepare_cookie(app, &unique_task_id("analyze-playlist"));
+    let proxy = identity::next_proxy(app);
+    let retry_args = analyze_args(url, AnalyzeMode::PlaylistRetry, None, cookies.as_deref(), proxy.as_deref());
+    let res = run_yt_dlp(&yt_dlp, &retry_args, Duration::from_secs(180))
+        .map(|s| parse_playlist_stdout(&s))
+        .map_err(|e| format!("Erro ao analisar playlist: {} (lean: {})", e, lean_err));
+    if let Some(j) = &cookies {
+        let _ = fs::remove_file(j);
+    }
+    res
+}
+
+#[tauri::command]
+async fn analyze_video(app: AppHandle, url: String) -> Result<AnalysisResult, String> {
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || analyze_video_blocking(&app2, &url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn analyze_playlist(app: AppHandle, url: String) -> Result<PlaylistResult, String> {
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || analyze_playlist_blocking(&app2, &url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 
 #[tauri::command]
 async fn start_download(
@@ -623,6 +749,82 @@ async fn open_folder(path: String) -> Result<(), String> {
 pub mod analysis_cache;
 pub mod identity;
 pub mod updater;
+
+#[cfg(test)]
+mod analyze_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn lean_video_nao_tem_js_nem_sleep() {
+        let a = analyze_args("https://youtu.be/x", AnalyzeMode::LeanVideo, None, None, None);
+        assert!(a.iter().all(|s| s != "--js-runtimes" && s != "--remote-components" && s != "--sleep-requests"));
+        assert_eq!(a[a.iter().position(|s| s == "--retries").unwrap() + 1], "2");
+        assert_eq!(a[a.iter().position(|s| s == "--socket-timeout").unwrap() + 1], "10");
+        assert_eq!(a.last().unwrap(), "https://youtu.be/x");
+    }
+
+    #[test]
+    fn full_video_tem_node_e_quickjs() {
+        let a = analyze_args("u", AnalyzeMode::FullVideo, Some(Path::new("qjs.exe")), Some(Path::new("jar.txt")), Some("http://p:1"));
+        assert!(a.iter().any(|s| s == "--js-runtimes"));
+        assert!(a.iter().any(|s| s == "quickjs:qjs.exe"));
+        assert!(a.iter().any(|s| s == "jar.txt"));
+        assert!(a.iter().any(|s| s == "http://p:1"));
+        assert!(a.iter().all(|s| s != "--sleep-requests"));
+    }
+
+    #[test]
+    fn lean_playlist_e_flat_e_retry_tem_cookie_proxy() {
+        let a = analyze_args("u", AnalyzeMode::LeanPlaylist, None, None, None);
+        assert_eq!(a[0], "--flat-playlist");
+        assert!(a.iter().all(|s| s != "--js-runtimes" && s != "--cookies"));
+        let b = analyze_args("u", AnalyzeMode::PlaylistRetry, None, Some(Path::new("jar.txt")), Some("http://p:1"));
+        assert_eq!(b[0], "--flat-playlist");
+        assert!(b.iter().any(|s| s == "jar.txt"));
+        assert!(b.iter().any(|s| s == "http://p:1"));
+        assert!(b.iter().all(|s| s != "--js-runtimes"));
+    }
+
+    #[test]
+    fn parse_video_extraia_alturas_ordenadas() {
+        let json = r#"{"title":"T","thumbnail":"th","uploader":"U","duration":125,"formats":[
+            {"vcodec":"avc1","ext":"mp4","height":720},
+            {"vcodec":"avc1","ext":"mp4","height":1080},
+            {"vcodec":"none","ext":"m4a","height":720},
+            {"vcodec":"avc1","ext":"mhtml","height":720},
+            {"vcodec":"vp9","ext":"webm","height":1080},
+            {"vcodec":"avc1","ext":"mp4","height":144}]}"#;
+        let r = parse_video_json(json).unwrap();
+        assert_eq!(r.title, "T");
+        assert_eq!(r.duration.as_deref(), Some("02:05"));
+        assert_eq!(r.resolutions, vec!["1080".to_string(), "720".to_string(), "144".to_string()]);
+        assert!(!needs_fallback(&r));
+    }
+
+    #[test]
+    fn parse_video_sem_formatos_cai_para_melhor_e_precisa_fallback() {
+        let r = parse_video_json(r#"{"title":"T","formats":[]}"#).unwrap();
+        assert_eq!(r.resolutions, vec!["Melhor".to_string()]);
+        assert!(needs_fallback(&r));
+    }
+
+    #[test]
+    fn baixa_resolucao_unica_precisa_fallback() {
+        let r = parse_video_json(r#"{"title":"T","formats":[{"vcodec":"avc1","ext":"mp4","height":360}]}"#).unwrap();
+        assert_eq!(r.resolutions, vec!["360".to_string()]);
+        assert!(needs_fallback(&r));
+    }
+
+    #[test]
+    fn parse_playlist_le_so_linhas_validas() {
+        let s = "{\"playlist_title\":\"PL\",\"title\":\"A\",\"url\":\"https://youtu.be/a\"}\n\nlixo\n{\"title\":\"B\",\"webpage_url\":\"https://youtu.be/b\"}\n{\"title\":\"C\"}\n";
+        let r = parse_playlist_stdout(s);
+        assert_eq!(r.title, "PL");
+        assert_eq!(r.videos.len(), 2);
+        assert_eq!(r.videos[1].url, "https://youtu.be/b");
+    }
+}
 
 pub fn run() {
     tauri::Builder::default()
