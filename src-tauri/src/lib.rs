@@ -136,8 +136,20 @@ fn analyze_args(url: &str, mode: AnalyzeMode, qjs: Option<&Path>, cookie: Option
     let mut a: Vec<String> = Vec::new();
     let push = |a: &mut Vec<String>, xs: &[&str]| xs.iter().for_each(|x| a.push(x.to_string()));
     match mode {
-        AnalyzeMode::LeanVideo => push(&mut a, &["--dump-json", "--no-playlist", "--no-warnings", "--socket-timeout", "10", "--retries", "2"]),
-        AnalyzeMode::LeanPlaylist => push(&mut a, &["--flat-playlist", "--dump-json", "--no-warnings", "--socket-timeout", "10", "--retries", "2"]),
+        AnalyzeMode::LeanVideo => {
+            push(&mut a, &["--dump-json", "--no-playlist", "--no-warnings", "--socket-timeout", "10", "--retries", "2"]);
+            if let Some(p) = proxy {
+                a.push("--proxy".to_string());
+                a.push(p.to_string());
+            }
+        }
+        AnalyzeMode::LeanPlaylist => {
+            push(&mut a, &["--flat-playlist", "--dump-json", "--no-warnings", "--socket-timeout", "10", "--retries", "2"]);
+            if let Some(p) = proxy {
+                a.push("--proxy".to_string());
+                a.push(p.to_string());
+            }
+        }
         AnalyzeMode::FullVideo => {
             push(&mut a, &["--dump-json", "--no-playlist", "--no-warnings", "--remote-components", "ejs:github", "--js-runtimes", "node"]);
             if let Some(q) = qjs {
@@ -305,7 +317,8 @@ fn analyze_video_blocking(app: &AppHandle, url: &str) -> Result<AnalysisResult, 
     use std::time::Duration;
     let yt_dlp = get_bin_path(app, "yt-dlp.exe");
     println!("[analyze_video] Using yt-dlp binary at: {:?}", yt_dlp);
-    let lean_args = analyze_args(url, AnalyzeMode::LeanVideo, None, None, None);
+    let proxy = identity::next_proxy(app);
+    let lean_args = analyze_args(url, AnalyzeMode::LeanVideo, None, None, proxy.as_deref());
     let lean_err: String;
     match run_yt_dlp(&yt_dlp, &lean_args, Duration::from_secs(60)) {
         Ok(stdout) => match parse_video_json(&stdout) {
@@ -325,7 +338,6 @@ fn analyze_video_blocking(app: &AppHandle, url: &str) -> Result<AnalysisResult, 
     println!("[analyze_video] fallback completo (lean: {})", lean_err);
     let qjs = get_bin_path(app, "qjs.exe");
     let cookies = identity::prepare_cookie(app, &unique_task_id("analyze"));
-    let proxy = identity::next_proxy(app);
     let full_args = analyze_args(
         url,
         AnalyzeMode::FullVideo,
@@ -346,7 +358,8 @@ fn analyze_playlist_blocking(app: &AppHandle, url: &str) -> Result<PlaylistResul
     use std::time::Duration;
     let yt_dlp = get_bin_path(app, "yt-dlp.exe");
     println!("[analyze_playlist] Using yt-dlp binary at: {:?}", yt_dlp);
-    let lean_args = analyze_args(url, AnalyzeMode::LeanPlaylist, None, None, None);
+    let proxy = identity::next_proxy(app);
+    let lean_args = analyze_args(url, AnalyzeMode::LeanPlaylist, None, None, proxy.as_deref());
     let lean_err: String;
     match run_yt_dlp(&yt_dlp, &lean_args, Duration::from_secs(120)) {
         Ok(stdout) => {
@@ -362,7 +375,6 @@ fn analyze_playlist_blocking(app: &AppHandle, url: &str) -> Result<PlaylistResul
     // Cobre usuário com proxy configurado e sessão barrada.
     println!("[analyze_playlist] retry com cookie/proxy (lean: {})", lean_err);
     let cookies = identity::prepare_cookie(app, &unique_task_id("analyze-playlist"));
-    let proxy = identity::next_proxy(app);
     let retry_args = analyze_args(url, AnalyzeMode::PlaylistRetry, None, cookies.as_deref(), proxy.as_deref());
     let res = run_yt_dlp(&yt_dlp, &retry_args, Duration::from_secs(180))
         .map(|s| parse_playlist_stdout(&s))
@@ -796,6 +808,8 @@ mod analyze_tests {
         assert_eq!(a[a.iter().position(|s| s == "--retries").unwrap() + 1], "2");
         assert_eq!(a[a.iter().position(|s| s == "--socket-timeout").unwrap() + 1], "10");
         assert_eq!(a.last().unwrap(), "https://youtu.be/x");
+        let b = analyze_args("https://youtu.be/x", AnalyzeMode::LeanVideo, None, None, Some("http://p:1"));
+        assert_eq!(b[b.iter().position(|s| s == "--proxy").unwrap() + 1], "http://p:1");
     }
 
     #[test]
@@ -813,6 +827,8 @@ mod analyze_tests {
         let a = analyze_args("u", AnalyzeMode::LeanPlaylist, None, None, None);
         assert_eq!(a[0], "--flat-playlist");
         assert!(a.iter().all(|s| s != "--js-runtimes" && s != "--cookies"));
+        let a2 = analyze_args("u", AnalyzeMode::LeanPlaylist, None, None, Some("http://p:1"));
+        assert_eq!(a2[a2.iter().position(|s| s == "--proxy").unwrap() + 1], "http://p:1");
         let b = analyze_args("u", AnalyzeMode::PlaylistRetry, None, Some(Path::new("jar.txt")), Some("http://p:1"));
         assert_eq!(b[0], "--flat-playlist");
         assert!(b.iter().any(|s| s == "jar.txt"));
