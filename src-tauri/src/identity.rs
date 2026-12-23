@@ -103,6 +103,61 @@ mod tests {
     fn round_robin_sem_opcoes_nao_panica() {
         assert_eq!(next_index(7, 0), 0);
     }
+
+    #[test]
+    fn proxy_at_vazia_e_round_robin_com_wrap() {
+        assert_eq!(proxy_at(&[], 3), None);
+        let proxies = vec!["p0".to_string(), "p1".to_string()];
+        assert_eq!(proxy_at(&proxies, 0), Some((1, "p0".to_string())));
+        assert_eq!(proxy_at(&proxies, 3), Some((0, "p1".to_string()))); // 3 % 2 = 1, próximo 0
+        assert_eq!(proxy_at(&proxies, 4), Some((1, "p0".to_string())));
+    }
+
+    fn test_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ytdl-identity-{}-{}", std::process::id(), name));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn ensure_cookie_slot_valido_nao_gera() {
+        let dir = test_dir("valido");
+        let slot = dir.join("jar.txt");
+        std::fs::write(&slot, VALID_JAR).unwrap();
+        assert!(ensure_cookie_slot(&slot, |_| panic!("slot válido não deveria gerar")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_cookie_slot_ausente_gera_uma_vez() {
+        let dir = test_dir("gera");
+        let slot = dir.join("jar.txt");
+        let _ = std::fs::remove_file(&slot);
+        let ok = ensure_cookie_slot(&slot, |p| std::fs::write(p, VALID_JAR).map_err(|e| e.to_string()));
+        assert!(ok);
+        assert!(validate_cookie_jar(&std::fs::read_to_string(&slot).unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_cookie_slot_falha_de_geracao_retorna_false() {
+        let dir = test_dir("falha");
+        let slot = dir.join("jar.txt");
+        let _ = std::fs::remove_file(&slot);
+        assert!(!ensure_cookie_slot(&slot, |_| Err("curl indisponível".to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_cookie_slot_invalido_tenta_gerar() {
+        let dir = test_dir("invalido");
+        let slot = dir.join("jar.txt");
+        std::fs::write(&slot, "lixo sem visitor").unwrap();
+        let ok = ensure_cookie_slot(&slot, |p| std::fs::write(p, VALID_JAR).map_err(|e| e.to_string()));
+        assert!(ok);
+        assert!(validate_cookie_jar(&std::fs::read_to_string(&slot).unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -162,6 +217,15 @@ pub fn generate_cookie_jar(slot: &Path) -> Result<(), String> {
     }
 }
 
+/// Slot válido dispensa gerar (lazy); ausente/inválido gera uma vez via
+/// `generate`. Falha de geração => false (download segue sem cookies).
+pub fn ensure_cookie_slot(slot: &Path, generate: impl FnOnce(&Path) -> Result<(), String>) -> bool {
+    let valid = fs::read_to_string(slot).ok()
+        .map(|c| validate_cookie_jar(&c))
+        .unwrap_or(false);
+    valid || generate(slot).is_ok()
+}
+
 /// Avança o índice do pool (round-robin persistido), gera o slot se faltar e
 /// devolve uma CÓPIA temporária por tarefa — o yt-dlp reescreve o jar ao sair
 /// e o master não pode ser tocado por runs concorrentes.
@@ -174,10 +238,7 @@ pub fn prepare_cookie(app: &AppHandle, task_id: &str) -> Option<PathBuf> {
     save_state(app, &st);
 
     let slot = dir.join(format!("jar_{}.txt", idx));
-    let valid = fs::read_to_string(&slot).ok()
-        .map(|c| validate_cookie_jar(&c))
-        .unwrap_or(false);
-    if !valid && generate_cookie_jar(&slot).is_err() {
+    if !ensure_cookie_slot(&slot, generate_cookie_jar) {
         return None;
     }
 
@@ -191,15 +252,22 @@ pub fn prepare_cookie(app: &AppHandle, task_id: &str) -> Option<PathBuf> {
     }
 }
 
-/// Round-robin da lista de proxies do usuário (vazia => None).
-pub fn next_proxy(app: &AppHandle) -> Option<String> {
-    let proxies = load_settings_sync(app).proxies;
+/// Escolha round-robin pura: devolve (próximo índice, proxy sorteado);
+/// lista vazia => None. O índice persistido pode exceder a lista (wrap % len).
+pub fn proxy_at(proxies: &[String], proxy_idx: usize) -> Option<(usize, String)> {
     if proxies.is_empty() {
         return None;
     }
+    let idx = proxy_idx % proxies.len();
+    Some((next_index(idx, proxies.len()), proxies[idx].clone()))
+}
+
+/// Round-robin da lista de proxies do usuário (vazia => None).
+pub fn next_proxy(app: &AppHandle) -> Option<String> {
+    let proxies = load_settings_sync(app).proxies;
     let mut st = load_state(app);
-    let idx = st.proxy_idx % proxies.len();
-    st.proxy_idx = next_index(idx, proxies.len());
+    let (next, value) = proxy_at(&proxies, st.proxy_idx)?;
+    st.proxy_idx = next;
     save_state(app, &st);
-    Some(proxies[idx].clone())
+    Some(value)
 }
