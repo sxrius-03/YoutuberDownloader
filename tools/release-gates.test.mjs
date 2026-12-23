@@ -3,11 +3,11 @@
 // Root override for mutation proofs in a temp copy:
 //   YTDOWNLOADER_ROOT=<temp-root> node --test tools/release-gates.test.mjs
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { checkYtdlpVersion, EXPECTED_YTDLP_VERSION } from './check-ytdlp-version.mjs';
+import { checkYtdlpVersion, EXPECTED_YTDLP_VERSION, extractYtdlpVersion } from './check-ytdlp-version.mjs';
 
 const ROOT = process.env.YTDOWNLOADER_ROOT || path.resolve(import.meta.dirname, '..');
 const readText = (rel) => readFileSync(path.join(ROOT, rel), 'utf8');
@@ -59,18 +59,112 @@ test('version parity: every version surface agrees', () => {
   );
 });
 
-test('release pipeline static gate: workflow + bump script', () => {
-  const yml = readText('.github/workflows/release.yml');
-  assert.match(yml, /tags:\s*\n\s*-\s*'v\*'/, 'release.yml must trigger on v* tags');
-  assert.match(yml, /contents:\s*write/, 'release.yml must grant contents: write');
-  assert.match(yml, /npx tauri build/, 'release.yml must run tauri build');
-  assert.ok(yml.includes('bundle/nsis/*.exe'), 'release.yml must publish the NSIS glob');
-  assert.ok(yml.includes('bundle/msi/*.msi'), 'release.yml must publish the MSI glob');
+// --- indentation-aware block extraction (stdlib only, no YAML dep) ---
+// A substring anywhere in the file (comment, echo, dead branch) must not
+// satisfy the release gate: assertions are scoped to the actual YAML blocks.
+function stripHashComments(text) {
+  return text.split(/\r?\n/).map((line) => {
+    let quote = null;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (quote) { if (ch === quote) quote = null; }
+      else if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === '#') return line.slice(0, i).replace(/\s+$/, '');
+    }
+    return line;
+  });
+}
 
-  const bump = readText('bump-version.ps1').replace(/\\/g, '/');
-  for (const rel of ['package.json', 'frontend/package.json', 'src-tauri/tauri.conf.json', 'src-tauri/Cargo.toml', 'frontend/src/App.tsx']) {
-    assert.ok(bump.includes(rel), `bump-version.ps1 must reference ${rel}`);
+const indentOf = (l) => l.match(/^ */)[0].length;
+
+function blockRange(lines, idx) {
+  const base = indentOf(lines[idx]);
+  let end = idx + 1;
+  while (end < lines.length) {
+    if (lines[end].trim() !== '' && indentOf(lines[end]) <= base) break;
+    end++;
   }
+  return [idx + 1, end];
+}
+
+function findKey(lines, start, end, re) {
+  for (let i = start; i < end; i++) if (re.test(lines[i])) return i;
+  return -1;
+}
+
+test('release pipeline static gate: workflow + bump script (block-scoped)', () => {
+  const lines = stripHashComments(readText('.github/workflows/release.yml'));
+
+  // (a) top-level permissions: block must contain contents: write
+  const permIdx = findKey(lines, 0, lines.length, /^permissions:\s*$/);
+  assert.ok(permIdx >= 0, 'release.yml must have a top-level permissions: block');
+  const [permStart, permEnd] = blockRange(lines, permIdx);
+  assert.ok(
+    lines.slice(permStart, permEnd).some((l) => /^\s*contents:\s*write\s*$/.test(l)),
+    'top-level permissions: block must contain contents: write',
+  );
+
+  // (b) on.push.tags must contain v* (any quote style, block or flow list)
+  const onIdx = findKey(lines, 0, lines.length, /^on:\s*$/);
+  assert.ok(onIdx >= 0, 'release.yml must have a top-level on: block');
+  const [onStart, onEnd] = blockRange(lines, onIdx);
+  const pushIdx = findKey(lines, onStart, onEnd, /^\s*push:\s*$/);
+  assert.ok(pushIdx >= 0, 'on: block must contain push:');
+  const [pushStart, pushEnd] = blockRange(lines, pushIdx);
+  const tagsIdx = findKey(lines, pushStart, pushEnd, /^\s*tags:\s*(.*)$/);
+  assert.ok(tagsIdx >= 0, 'on.push must contain tags:');
+  const tagsRest = lines[tagsIdx].match(/^\s*tags:\s*(.*)$/)[1].trim();
+  const tagOk = tagsRest.startsWith('[')
+    ? /['"]?v\*['"]?/.test(tagsRest)
+    : lines.slice(...blockRange(lines, tagsIdx)).some((l) => /^\s*-\s*['"]?v\*['"]?\s*$/.test(l));
+  assert.ok(tagOk, 'on.push.tags must contain v*');
+
+  // (c) publish globs + tauri build must execute inside actual run: blocks,
+  // on a real command line (Get-ChildItem / gh release), not an echo.
+  const runLines = [];
+  lines.forEach((l, i) => {
+    const m = l.match(/^\s*(?:-\s*)?run:\s*(.*)$/);
+    if (!m) return;
+    const rest = m[1].trim();
+    if (rest === '' || rest === '|' || rest === '>') {
+      const [s, e] = blockRange(lines, i);
+      runLines.push(...lines.slice(s, e));
+    } else {
+      runLines.push(rest);
+    }
+  });
+  assert.ok(runLines.length > 0, 'release.yml must contain run: blocks');
+  const isEchoOnly = (l) => /^\s*(echo|Write-Host)\b/.test(l);
+  assert.ok(
+    runLines.some((l) => /npx\s+tauri\s+build/.test(l) && !isEchoOnly(l)),
+    'a run: block must execute npx tauri build',
+  );
+  for (const [label, glob] of [['NSIS', 'bundle/nsis/*.exe'], ['MSI', 'bundle/msi/*.msi']]) {
+    assert.ok(
+      runLines.some((l) => l.includes(glob) && /(Get-ChildItem|gh\s+release)/.test(l) && !isEchoOnly(l)),
+      `a run: block must publish the ${label} glob via Get-ChildItem/gh release`,
+    );
+  }
+
+  // bump-version.ps1: parsed Join-Path assignments AND parsed git add tokens
+  // must each equal the expected versioned-file set (not whole-file substring).
+  const bumpLines = stripHashComments(readText('bump-version.ps1'));
+  const bump = bumpLines.join('\n');
+  const assignPaths = [...bump.matchAll(/\$\w+\s*=\s*Join-Path\s+\$PSScriptRoot\s+"([^"]+)"/g)]
+    .map((m) => m[1].replace(/\\/g, '/'));
+  const gitAddLine = bumpLines.find((l) => /^\s*git\s+add\s+/.test(l));
+  assert.ok(gitAddLine, 'bump-version.ps1 must stage files with git add');
+  const gitAddPaths = gitAddLine.trim().split(/\s+/).slice(2)
+    .map((t) => t.replace(/^["']|["']$/g, '').replace(/\\/g, '/'));
+  const expected = ['frontend/package.json', 'frontend/src/App.tsx', 'package.json', 'src-tauri/Cargo.toml', 'src-tauri/tauri.conf.json'];
+  assert.deepEqual(
+    [...new Set(assignPaths)].sort(), expected,
+    `bump Join-Path assignments diverge from versioned set: ${JSON.stringify(assignPaths)}`,
+  );
+  assert.deepEqual(
+    [...new Set(gitAddPaths)].sort(), expected,
+    `bump git add list diverges from versioned set: ${JSON.stringify(gitAddPaths)}`,
+  );
 });
 
 test('yt-dlp preflight: bundled binary matches probed version', () => {
@@ -95,6 +189,10 @@ test('yt-dlp preflight: mismatched version fails, matching fixture passes', () =
     assert.match(wrong.reason, /1999\.01\.01/);
     const right = checkYtdlpVersion({ binPath: fakeBin, runVersion: () => EXPECTED_YTDLP_VERSION });
     assert.equal(right.ok, true, right.reason);
+    // Version scan tolerates a leading v and warning noise around the version.
+    assert.equal(extractYtdlpVersion('v2026.08.19'), EXPECTED_YTDLP_VERSION);
+    assert.equal(extractYtdlpVersion('WARNING something\n2026.08.19\n'), EXPECTED_YTDLP_VERSION);
+    assert.equal(extractYtdlpVersion('no version here'), null);
     // Injection must not bypass the existence gate (fail-closed).
     const absent = checkYtdlpVersion({ binPath: path.join(dir, 'nope.exe'), runVersion: () => EXPECTED_YTDLP_VERSION });
     assert.equal(absent.ok, false);

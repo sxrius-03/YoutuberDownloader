@@ -265,6 +265,9 @@ pub fn proxy_at(proxies: &[String], proxy_idx: usize) -> Option<(usize, String)>
 /// Round-robin da lista de proxies do usuário (vazia => None).
 pub fn next_proxy(app: &AppHandle) -> Option<String> {
     let proxies = load_settings_sync(app).proxies;
+    if proxies.is_empty() {
+        return None;
+    }
     let mut st = load_state(app);
     let (next, value) = proxy_at(&proxies, st.proxy_idx)?;
     st.proxy_idx = next;

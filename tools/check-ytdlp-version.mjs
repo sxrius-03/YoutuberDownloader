@@ -2,22 +2,34 @@
 // version recorded in docs/licoes-projetos/youtubedownloader.md #### 9
 // (bundled bin/yt-dlp.exe 2026.08.19). Missing binary or exec error is FAIL,
 // never a silent pass.
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const EXPECTED_YTDLP_VERSION = '2026.08.19';
 
+// Scan stdout+stderr for the first calendar version; a leading "v" and any
+// surrounding noise are ignored. Returns null when no version is present.
+export function extractYtdlpVersion(text) {
+  return String(text).match(/\d{4}\.\d{2}\.\d{2}/)?.[0] ?? null;
+}
+
+function runOnce(binPath) {
+  const r = spawnSync(binPath, ['--version'], { encoding: 'utf8', timeout: 30000 });
+  if (r.error) throw r.error;
+  const version = extractYtdlpVersion(`${r.stdout ?? ''}\n${r.stderr ?? ''}`);
+  if (!version) throw new Error(`no version in yt-dlp --version output (status=${r.status})`);
+  return version;
+}
+
 export function defaultRunVersion(binPath) {
   // One retry: a transient AV lock on the PyInstaller exe must not flake the
   // gate, but a second failure still propagates (fail-closed in the caller).
   try {
-    const out = execFileSync(binPath, ['--version'], { encoding: 'utf8', timeout: 30000 });
-    return out.trim().split(/\s+/)[0];
+    return runOnce(binPath);
   } catch {
-    const out = execFileSync(binPath, ['--version'], { encoding: 'utf8', timeout: 30000 });
-    return out.trim().split(/\s+/)[0];
+    return runOnce(binPath);
   }
 }
 
