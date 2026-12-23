@@ -12,7 +12,8 @@
                     "test:e2e":  "npm run frontend:build \u0026\u0026 playwright test",
                     "tauri:dev":  "tauri dev",
                     "tauri:build":  "tauri build",
-                    "version:bump":  "powershell -ExecutionPolicy Bypass -File ./bump-version.ps1"
+                    "version:bump":  "powershell -ExecutionPolicy Bypass -File ./bump-version.ps1",
+                    "test:release-gates":  "node --test tools/release-gates.test.mjs"
                 },
     "devDependencies":  {
                             "@playwright/test":  "^1.62.1",
